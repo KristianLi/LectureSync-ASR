@@ -48,6 +48,59 @@ _HALLUCINATED_PHRASES = frozenset(
 )  # fmt: skip
 _HALLUCINATION_MAX_CONFIDENCE = 0.6
 _LOOP_MIN_REPEATS = 3
+_LOOP_MAX_NGRAM = 12  # longest repeated unit (in words) searched for inside one phrase
+_MAX_WORDS_PER_SEC = 10.0  # nobody lectures faster; beyond it the timestamps have collapsed
+
+
+def _loop_repeats_needed(n_words: int) -> float:
+    """Repetitions of an ``n_words``-long unit that mark a decoder loop rather than speech.
+
+    Short units need many repeats, because people do say "no, no, no" or read out
+    "one, one, one, one"; a clause of four or more words said two and a half times in a
+    row is already not something a lecturer does.
+    """
+    if n_words == 1:
+        return 8.0
+    return 4.0 if n_words <= 3 else 2.5
+
+
+def collapse_repeated_ngrams(text: str) -> str:
+    """Collapse a word sequence that the decoder repeated back to back into one copy.
+
+    A stuck decoder emits one phrase dozens of times *inside a single timestamp pair*
+    ("you can see the data, you can see the data, ..."), with high token probability, so
+    neither the phrase-level loop rule nor the confidence helps. Words are compared
+    lower-cased and without punctuation; a trailing partial repeat counts fractionally
+    and is removed with the loop. Text without such a loop is returned unchanged.
+    """
+    words = text.split()
+    if len(words) < 8:
+        return text
+    keys = [_NON_WORD_RE.sub("", word.lower()) for word in words]
+    kept: List[str] = []
+    index, total = 0, len(words)
+    while index < total:
+        best_span, best_unit = 0, 0
+        for size in range(1, min(_LOOP_MAX_NGRAM, (total - index) // 2) + 1):
+            unit = keys[index : index + size]
+            cursor = index + size
+            while keys[cursor : cursor + size] == unit:
+                cursor += size
+            full = (cursor - index) // size
+            partial = 0
+            while partial < size and cursor + partial < total and keys[cursor + partial] == unit[partial]:
+                partial += 1
+            if full >= 2 and full + partial / size >= _loop_repeats_needed(size):
+                span = cursor + partial - index
+                if span > best_span:
+                    best_span, best_unit = span, size
+        if best_span:
+            kept.extend(words[index : index + best_unit])
+            index += best_span
+        else:
+            kept.append(words[index])
+            index += 1
+    return " ".join(kept) if len(kept) < total else text
 
 
 class TranscriptSegment(TypedDict):
@@ -400,16 +453,27 @@ class WhisperASR:
         Real recordings contain stretches the VAD lets through but nobody is lecturing in:
         applause, a video being played, students chatting after the lecture has ended. On
         those Whisper tends to (a) repeat one phrase over and over and (b) emit subtitle
-        boilerplate such as "Thank you." Three rules, applied to the phrases of one chunk:
+        boilerplate such as "Thank you." Five rules, applied to the phrases of one chunk:
 
-        1. a phrase repeated three or more times in a row is a loop; one copy is kept,
-        2. a stock phrase is dropped when it came out of a loop or has low confidence,
-        3. if nothing but stock phrases is left, the whole chunk is dropped.
+        1. words repeated back to back inside one phrase are collapsed to one copy
+           (:func:`collapse_repeated_ngrams`),
+        2. a phrase whose timestamps imply more than ten words per second is dropped: the
+           decoder kept writing after it ran out of audio, and such text is almost never
+           what was said,
+        3. a phrase repeated three or more times in a row is a loop; one copy is kept,
+        4. a stock phrase is dropped when it came out of a loop or has low confidence,
+        5. if nothing but stock phrases is left, the whole chunk is dropped.
 
         A clearly spoken "thank you" inside a chunk that has other content is kept.
         """
         if not self.filter_hallucinations or not items:
             return items
+        items = [{**item, "text": collapse_repeated_ngrams(str(item["text"]))} for item in items]
+        items = [
+            item
+            for item in items
+            if len(item["text"].split()) <= _MAX_WORDS_PER_SEC * max(float(item["end"]) - float(item["start"]), 1e-3)
+        ]
 
         def key(item: Mapping[str, Any]) -> str:
             return _WHITESPACE_RE.sub(" ", _NON_WORD_RE.sub(" ", str(item["text"]).lower())).strip()

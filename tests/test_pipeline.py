@@ -36,7 +36,7 @@ import soundfile as sf  # noqa: E402
 import torch  # noqa: E402
 
 from src.aligner import SlideAligner, SlideDeck, attach_pages, jump_penalty, monotonic_dp_align  # noqa: E402
-from src.asr import WhisperASR  # noqa: E402
+from src.asr import WhisperASR, collapse_repeated_ngrams  # noqa: E402
 from src.pipeline import LecturePipeline, LectureResult, export_markdown  # noqa: E402
 from src.utils import SAMPLE_RATE, DeviceManager, format_timestamp, load_audio, load_config, normalize_text  # noqa: E402
 from src.vad import SpeechSegment, VoiceActivityDetector  # noqa: E402
@@ -554,8 +554,30 @@ def test_hallucination_filter() -> None:
     twice = [item("No.", 0.9), item("No.", 0.9, 1.0), item("That is wrong.", 0.9, 2.0)]
     assert asr._drop_hallucinations(twice) == twice  # two repeats are normal speech
 
+    # Loops inside a single phrase: high confidence, so only the repetition gives them away.
+    assert collapse_repeated_ngrams("So, " + "you can plot the loss, " * 30) == "So, you can plot the loss,"
+    assert collapse_repeated_ngrams("for example " + "xq, " * 40 + "and so on.") == "for example xq, and so on."
+    partial = "So, the lens is a thin disc, and the lens is a thin disc, and the lens is a thin"
+    assert collapse_repeated_ngrams(partial) == "So, the lens is a thin disc, and"
+    for spoken in (
+        "No, no, no, no, that is not what the gradient tells us here.",
+        "The box filter is one, one, one, one, one, one, divided by six.",
+        "This is the left image, this is the right image, and this is the difference.",
+        "It is very, very, very important that the kernel is flipped first.",
+    ):
+        assert collapse_repeated_ngrams(spoken) == spoken
+    inside = [item("The answer is " + "the same, and then " * 9 + "done.", 0.92), item("Next slide.", 0.9, 1.0)]
+    assert [x["text"] for x in asr._drop_hallucinations(inside)] == ["The answer is the same, and then done.", "Next slide."]
+
+    # Text crammed into a collapsed timestamp pair: the decoder ran past the end of the audio.
+    crammed = {"start": 29.95, "end": 30.0, "text": "and that is how the pooling layer works in practice", "confidence": 0.9}
+    brisk = {"start": 30.0, "end": 31.5, "text": "and that is how the pooling layer works in practice", "confidence": 0.9}
+    assert asr._drop_hallucinations([item("So we downsample."), crammed, brisk]) == [item("So we downsample."), brisk]
+
     asr.filter_hallucinations = False
     assert asr._drop_hallucinations([item("Thank you.", 0.2)]) != []
+    assert asr._drop_hallucinations(inside) == inside
+    assert asr._drop_hallucinations([crammed]) == [crammed]
 
 
 # --------------------------------------------------------------------------- model-backed tests
