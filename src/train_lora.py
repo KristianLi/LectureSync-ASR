@@ -5,11 +5,20 @@ visible: PEFT LoRA on the attention ``q_proj``/``v_proj`` projections, gradient
 accumulation, mixed precision (``fp16`` with a ``GradScaler`` or ``bf16``), linear
 warm-up/decay, periodic WER evaluation and adapter-only checkpoints.
 
+Memory safety: Whisper pads every clip to 30 s, so the encoder activations kept for the
+backward pass are large (several GB per batch of 8 in fp32). On a Mac the GPU shares
+the system RAM, and a run that outgrows it does not fail cleanly: macOS swaps until it
+stalls. Training therefore uses gradient checkpointing, caps the MPS allocator and
+stops itself if the process grows beyond a share of physical memory (``MemoryGuard``).
+
 Typical runs::
 
     # Free Colab T4: EdAcc (accented English), fp16, effective batch 16
     python -m src.train_lora --dataset edinburghcstr/edacc --precision fp16 \\
         --batch-size 8 --grad-accum-steps 2 --max-steps 1000
+
+    # 16 GB Mac: the defaults (batch 2 x accumulation 8, checkpointing, memory caps)
+    python -m src.train_lora --dataset edinburghcstr/edacc --max-steps 1000
 
     # Your own recordings: a JSONL/CSV manifest with "audio" and "text" columns
     python -m src.train_lora --manifest data/train.jsonl --eval-manifest data/dev.jsonl
@@ -28,12 +37,14 @@ import csv
 import io
 import json
 import math
+import os
 import random
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):  # allow ``python src/train_lora.py``
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -52,6 +63,7 @@ from .utils import (
     load_config,
     normalize_text,
     parse_overrides,
+    process_memory_gb,
     resample,
 )
 
@@ -261,6 +273,100 @@ def resolve_precision(requested: str, device: torch.device) -> PrecisionPlan:
     return PrecisionPlan("fp32", None, False)
 
 
+# --------------------------------------------------------------------------- memory safety
+
+
+def total_memory_gb() -> float:
+    """Physical memory of this machine in GiB."""
+    import psutil
+
+    return psutil.virtual_memory().total / 2**30
+
+
+def resolve_memory_limit(value: Any) -> Optional[float]:
+    """``auto`` -> 60 % of physical memory; a number -> that many GiB; ``0``/``none`` -> no limit."""
+    if value is None or str(value).lower() in {"none", "off", "0", "0.0", "false"}:
+        return None
+    if str(value).lower() == "auto":
+        return round(0.6 * total_memory_gb(), 1)
+    return float(value)
+
+
+class MemoryGuard:
+    """Stop the process before it exhausts memory.
+
+    A background thread samples the process's memory every ``interval_sec`` with
+    :func:`~src.utils.process_memory_gb` (on macOS the physical footprint, which unlike
+    the RSS includes the MPS buffers in unified memory). Past ``limit_gb`` it calls ``on_exceed``; the default logs the
+    reading and exits immediately, because the main thread may be blocked inside a GPU
+    kernel and every further second of swapping makes the machine less responsive.
+
+    Args:
+        limit_gb: Memory ceiling in GiB; ``None`` disables the guard.
+        interval_sec: Sampling period.
+        on_exceed: Called once with the offending reading in GiB.
+    """
+
+    def __init__(
+        self, limit_gb: Optional[float], interval_sec: float = 0.5, on_exceed: Optional[Callable[[float], None]] = None
+    ) -> None:
+        self.limit_gb = limit_gb
+        self.interval_sec = interval_sec
+        self.on_exceed = on_exceed or self._abort
+        self.peak_gb = 0.0
+        self.tripped = False
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    @staticmethod
+    def _abort(reading_gb: float) -> None:
+        logger.critical(
+            "Memory guard: process reached %.1f GiB; stopping to keep the system responsive. "
+            "Lower --batch-size or lora.max_memory_gb, or keep lora.gradient_checkpointing on.",
+            reading_gb,
+        )
+        os._exit(3)
+
+    def sample(self) -> float:
+        """Current process memory in GiB (also updates ``peak_gb``)."""
+        reading = process_memory_gb()
+        self.peak_gb = max(self.peak_gb, reading)
+        return reading
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval_sec):
+            reading = self.sample()
+            if self.limit_gb is not None and reading > self.limit_gb and not self.tripped:
+                self.tripped = True
+                self.on_exceed(reading)
+
+    def __enter__(self) -> "MemoryGuard":
+        self.sample()
+        self._thread = threading.Thread(target=self._run, name="memory-guard", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2 * self.interval_sec + 1)
+
+
+def cap_mps_memory(fraction: Any) -> None:
+    """Limit the MPS allocator to ``fraction`` of the GPU's recommended working set.
+
+    Allocations beyond the cap raise "MPS backend out of memory" instead of pushing
+    macOS into swap. ``None``/``0`` leaves PyTorch's default (which allows overshoot).
+    """
+    if fraction in (None, 0, "0", "none") or not torch.backends.mps.is_available():
+        return
+    fraction = float(fraction)
+    torch.mps.set_per_process_memory_fraction(fraction)
+    if hasattr(torch.mps, "recommended_max_memory"):
+        logger.info("MPS allocator capped at %.1f GiB (%.0f%% of the recommended working set)",
+                    fraction * torch.mps.recommended_max_memory() / 2**30, 100 * fraction)  # fmt: skip
+
+
 # --------------------------------------------------------------------------- model
 
 
@@ -276,17 +382,30 @@ def build_lora_model(cfg: Mapping[str, Any]) -> Tuple[Any, Any]:
     base = str(cfg["base_model"])
     processor = WhisperProcessor.from_pretrained(base)
     processor.tokenizer.set_prefix_tokens(language=str(cfg.get("language", "en")), task=str(cfg.get("task", "transcribe")))
-    model = WhisperForConditionalGeneration.from_pretrained(base)
+    # Master weights in fp32 whatever the checkpoint stores (whisper-large-v3-turbo ships
+    # fp16): mixed precision comes from autocast, and MPS/CPU train in full precision.
+    model = WhisperForConditionalGeneration.from_pretrained(base, dtype=torch.float32)
     # Labels already contain the language/task prefix, so nothing may be forced on top.
     model.config.forced_decoder_ids = None
     model.generation_config.forced_decoder_ids = None
     model.config.use_cache = False
+    if bool(cfg.get("gradient_checkpointing", True)):
+        # Recompute layer activations in the backward pass instead of keeping them: the
+        # biggest memory saving for 30-second Whisper inputs. Non-reentrant checkpointing
+        # works with frozen inputs, so no input-gradient hook is needed for LoRA.
+        if hasattr(model, "activation_checkpointing_enable"):  # transformers >= 5.20
+            model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+        else:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
+    # A list of module names, or one regex string, e.g. r".*decoder.*(q_proj|v_proj)" to adapt
+    # only the decoder (the encoder then keeps no activations for the backward pass).
+    targets = cfg.get("target_modules", ["q_proj", "v_proj"])
     lora_config = LoraConfig(
         r=int(cfg.get("r", 16)),
         lora_alpha=int(cfg.get("alpha", 32)),
         lora_dropout=float(cfg.get("dropout", 0.05)),
-        target_modules=list(cfg.get("target_modules", ["q_proj", "v_proj"])),
+        target_modules=targets if isinstance(targets, str) else list(targets),
         bias="none",
     )
     peft_model = get_peft_model(model, lora_config)
@@ -297,6 +416,29 @@ def build_lora_model(cfg: Mapping[str, Any]) -> Tuple[Any, Any]:
         lora_config.r, lora_config.target_modules, trainable / 1e6, total / 1e6, 100.0 * trainable / total,
     )  # fmt: skip
     return peft_model, processor
+
+
+def encoder_is_frozen(model: Any) -> bool:
+    """True when LoRA (or anything else) left no trainable parameter in the Whisper encoder."""
+    return not any(p.requires_grad for p in model.get_encoder().parameters())
+
+
+def training_loss(model: Any, features: torch.Tensor, labels: torch.Tensor, frozen_encoder: bool) -> torch.Tensor:
+    """Teacher-forced loss of one batch.
+
+    With a frozen encoder (decoder-only LoRA) the encoder runs under ``no_grad`` and only
+    its output reaches the decoder. Otherwise activation checkpointing marks the encoder
+    output as requiring gradients and the backward pass walks through every frozen
+    encoder layer, which for whisper-large-v3-turbo costs several GB and most of the step
+    time. (SpecAugment, applied inside the full forward, is skipped on this path.)
+    """
+    if not frozen_encoder:
+        return model(input_features=features, labels=labels).loss
+    from transformers.modeling_outputs import BaseModelOutput
+
+    with torch.no_grad():
+        hidden = model.get_encoder()(features).last_hidden_state
+    return model(encoder_outputs=BaseModelOutput(last_hidden_state=hidden), labels=labels).loss
 
 
 def linear_schedule(optimizer: torch.optim.Optimizer, warmup_steps: int, total_steps: int):
@@ -379,6 +521,9 @@ def train(cfg: Mapping[str, Any], train_records: SpeechRecords, eval_records: Op
     device_manager = device_manager or DeviceManager()
     device = device_manager.device
     plan = resolve_precision(str(cfg.get("precision", "auto")), device)
+    if device_manager.is_mps:
+        cap_mps_memory(cfg.get("mps_memory_fraction", 0.6))
+    memory_limit = resolve_memory_limit(cfg.get("max_memory_gb", "auto"))
     output_dir = Path(str(cfg["output_dir"]))
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -406,6 +551,9 @@ def train(cfg: Mapping[str, Any], train_records: SpeechRecords, eval_records: Op
     save_steps = int(cfg.get("save_steps", 0))
 
     trainable = [p for p in model.parameters() if p.requires_grad]
+    frozen_encoder = encoder_is_frozen(model)
+    if frozen_encoder:
+        logger.info("Encoder has no trainable parameters: it runs without gradients (decoder-only LoRA).")
     optimizer = torch.optim.AdamW(
         trainable, lr=float(cfg.get("learning_rate", 1e-4)), weight_decay=float(cfg.get("weight_decay", 0.0))
     )
@@ -413,10 +561,12 @@ def train(cfg: Mapping[str, Any], train_records: SpeechRecords, eval_records: Op
     scaler = torch.amp.GradScaler(device.type, enabled=plan.use_scaler)
 
     logger.info(
-        "Training on %s | precision=%s | batch=%d x accum=%d (effective %d) | steps=%d | %d utterances",
+        "Training on %s | precision=%s | batch=%d x accum=%d (effective %d) | steps=%d | %d utterances"
+        " | memory guard %s",
         device_manager.describe(), plan.name, batch_size, grad_accum, batch_size * grad_accum,
-        max_steps, len(train_records),
+        max_steps, len(train_records), f"{memory_limit:.1f} GiB" if memory_limit else "off",
     )  # fmt: skip
+    guard = MemoryGuard(memory_limit).__enter__()
 
     batches = cycle(train_loader)
     history: List[Dict[str, float]] = []
@@ -432,7 +582,7 @@ def train(cfg: Mapping[str, Any], train_records: SpeechRecords, eval_records: Op
             features = batch["input_features"].to(device)
             labels = batch["labels"].to(device)
             with torch.autocast(device.type, dtype=plan.autocast_dtype, enabled=plan.autocast_dtype is not None):
-                loss = model(input_features=features, labels=labels).loss
+                loss = training_loss(model, features, labels, frozen_encoder)
             if not torch.isfinite(loss):
                 raise FloatingPointError(
                     f"Non-finite loss at step {step}; lower the learning rate or use --precision fp32."
@@ -454,8 +604,8 @@ def train(cfg: Mapping[str, Any], train_records: SpeechRecords, eval_records: Op
             elapsed = time.perf_counter() - started
             window = logging_steps if step % logging_steps == 0 else (step % logging_steps)
             logger.info(
-                "step %5d/%d | loss %.4f | lr %.2e | %.2f s/step",
-                step, max_steps, running_loss / window, scheduler.get_last_lr()[0], elapsed / step,
+                "step %5d/%d | loss %.4f | lr %.2e | %.2f s/step | peak memory %.1f GiB",
+                step, max_steps, running_loss / window, scheduler.get_last_lr()[0], elapsed / step, guard.peak_gb,
             )  # fmt: skip
             history.append({"step": step, "train_loss": running_loss / window})
             running_loss = 0.0
@@ -465,12 +615,15 @@ def train(cfg: Mapping[str, Any], train_records: SpeechRecords, eval_records: Op
                                str(cfg.get("language", "en")), str(cfg.get("task", "transcribe")))  # fmt: skip
             logger.info("step %5d | eval_loss %.4f | eval_wer %.2f%%", step, metrics["eval_loss"], 100 * metrics["eval_wer"])
             history.append({"step": step, **metrics})
+            if device.type == "mps":
+                torch.mps.empty_cache()  # release the generation buffers before training resumes
 
         if save_steps > 0 and step % save_steps == 0 and step != max_steps:
             model.save_pretrained(str(output_dir / f"step-{step}"))
 
     model.save_pretrained(str(output_dir))
     device_manager.synchronize()
+    guard.__exit__(None, None, None)
     summary: Dict[str, Any] = {
         "output_dir": str(output_dir),
         "base_model": str(cfg["base_model"]),
@@ -479,6 +632,7 @@ def train(cfg: Mapping[str, Any], train_records: SpeechRecords, eval_records: Op
         "steps": max_steps,
         "effective_batch_size": batch_size * grad_accum,
         "train_seconds": round(time.perf_counter() - started, 1),
+        "peak_memory_gb": round(guard.peak_gb, 2),
         "history": history,
         "config": {k: v for k, v in cfg.items()},
     }

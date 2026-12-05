@@ -19,10 +19,12 @@ skipped when it is neither cached nor downloadable.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -580,6 +582,35 @@ def test_hallucination_filter() -> None:
     assert asr._drop_hallucinations([crammed]) == [crammed]
 
 
+def test_memory_guard() -> None:
+    """The training memory guard reports peaks, trips once past its limit and can be disabled."""
+    from src.train_lora import MemoryGuard, resolve_memory_limit, total_memory_gb
+
+    assert resolve_memory_limit("auto") == pytest.approx(0.6 * total_memory_gb(), abs=0.1)
+    assert resolve_memory_limit(0) is None and resolve_memory_limit("none") is None
+    assert resolve_memory_limit("7.5") == 7.5
+
+    readings: List[float] = []
+    with MemoryGuard(0.001, interval_sec=0.02, on_exceed=readings.append) as guard:  # any process exceeds 1 MB
+        time.sleep(0.2)
+    assert guard.tripped and len(readings) == 1 and readings[0] > 0.001
+    assert guard.peak_gb >= readings[0]
+
+    with MemoryGuard(None, interval_sec=0.02, on_exceed=readings.append) as idle:
+        time.sleep(0.1)
+    assert not idle.tripped and idle.peak_gb > 0 and len(readings) == 1
+
+    if torch.backends.mps.is_available():  # GPU tensors must count (they are invisible to the RSS)
+        from src.utils import process_memory_gb
+
+        before = process_memory_gb()
+        block = torch.ones(int(2**30 / 4), device="mps")  # 1 GiB
+        torch.mps.synchronize()
+        assert process_memory_gb() - before > 0.8
+        del block
+        torch.mps.empty_cache()
+
+
 # --------------------------------------------------------------------------- model-backed tests
 
 
@@ -740,6 +771,49 @@ def test_end_to_end_on_video_input(
             assert abs(seg["page"] - want) <= 1 or seg["page"] == timeline_page(seg["start"])
     notes = export_markdown(result)
     assert "alignment: text+visual" in notes
+
+
+def test_lora_training_smoke(workdir: Path) -> None:
+    """Two LoRA steps on synthetic audio with gradient checkpointing and the memory guard enabled."""
+    from src import train_lora
+
+    out = workdir / "lora_runs" / "unused"
+    assert train_lora.main(["--smoke-test", "--device", "cpu", "--output-dir", str(out)]) == 0
+    summary = json.loads((out.parent / "smoke-test-lora" / "training_summary.json").read_text())
+    assert summary["steps"] == 2 and summary["peak_memory_gb"] > 0
+    assert summary["config"]["gradient_checkpointing"] is True
+    assert (out.parent / "smoke-test-lora" / "adapter_config.json").exists()
+
+
+def test_build_lora_model_options(workdir: Path) -> None:
+    """fp16-stored checkpoints train with fp32 master weights; a regex limits LoRA to the decoder."""
+    from transformers import WhisperForConditionalGeneration, WhisperProcessor
+
+    from src.train_lora import build_lora_model
+
+    half_dir = workdir / "whisper_tiny_fp16"
+    if not half_dir.exists():  # stands in for whisper-large-v3-turbo, which ships fp16 weights
+        WhisperForConditionalGeneration.from_pretrained(TEST_MODEL, dtype=torch.float16).save_pretrained(half_dir)
+        WhisperProcessor.from_pretrained(TEST_MODEL).save_pretrained(half_dir)
+    cfg = {"base_model": str(half_dir), "r": 4, "alpha": 8, "target_modules": r".*decoder.*(q_proj|v_proj)",
+           "gradient_checkpointing": False}  # fmt: skip
+    model, _ = build_lora_model(cfg)
+    trainable = [name for name, p in model.named_parameters() if p.requires_grad]
+    assert trainable and all(".decoder." in name for name in trainable)
+    assert all(p.dtype == torch.float32 for p in model.parameters())
+
+    # Decoder-only LoRA: the encoder is run without gradients, and the loss is unchanged.
+    from src.train_lora import encoder_is_frozen, training_loss
+
+    assert encoder_is_frozen(model)
+    model.eval()  # no dropout, so both paths must agree exactly
+    features = torch.randn(1, 80, 3000)
+    labels = torch.tensor([[50259, 50359, 50363, 1012, 307, 257, 1500, 13, 50257]])
+    fast = training_loss(model, features, labels, frozen_encoder=True)
+    full = training_loss(model, features, labels, frozen_encoder=False)
+    assert torch.allclose(fast, full, atol=1e-4)
+    fast.backward()
+    assert all(p.grad is not None for name, p in model.named_parameters() if p.requires_grad)
 
 
 def test_lora_adapter_loading(config: Dict[str, Any], device_manager: DeviceManager, workdir: Path) -> None:

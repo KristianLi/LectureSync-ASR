@@ -81,13 +81,16 @@ lora:
   r: 16
   alpha: 32
   dropout: 0.05
-  target_modules: [q_proj, v_proj]
+  target_modules: [q_proj, v_proj]   # or one regex, e.g. ".*decoder.*(q_proj|v_proj)" (decoder only)
   learning_rate: 1.0e-4
   weight_decay: 0.0
   warmup_steps: 50
   max_steps: 1000
-  batch_size: 8
-  grad_accum_steps: 2       # effective batch = batch_size * grad_accum_steps
+  batch_size: 2             # Whisper pads every clip to 30 s; 2 fits a 16 GB Mac (use 8 on a 16 GB CUDA GPU)
+  grad_accum_steps: 8       # effective batch = batch_size * grad_accum_steps
+  gradient_checkpointing: true   # recompute activations in the backward pass (much less memory, extra compute)
+  mps_memory_fraction: 0.6  # cap the MPS allocator (share of the GPU working set); OOM error instead of swapping
+  max_memory_gb: auto       # stop training if the process exceeds this (auto = 60% of physical RAM; 0 = off)
   max_grad_norm: 1.0
   precision: auto           # auto | fp16 | bf16 | fp32
   max_audio_sec: 30.0

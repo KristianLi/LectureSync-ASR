@@ -7,11 +7,13 @@ rest of the code base never hard-codes ``"mps"``, ``"cuda"`` or ``"cpu"``.
 from __future__ import annotations
 
 import copy
+import ctypes
 import logging
 import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -467,6 +469,42 @@ def format_timestamp(seconds: float) -> str:
     hours, rem = divmod(total, 3600)
     minutes, secs = divmod(rem, 60)
     return f"{hours:d}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+
+
+class _RUsageInfoV2(ctypes.Structure):
+    """``struct rusage_info_v2`` from ``<sys/resource.h>`` (macOS)."""
+
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [
+        (name, ctypes.c_uint64)
+        for name in (
+            "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins", "wired_size",
+            "resident_size", "phys_footprint", "proc_start_abstime", "proc_exit_abstime", "child_user_time",
+            "child_system_time", "child_pkg_idle_wkups", "child_interrupt_wkups", "child_pageins",
+            "child_elapsed_abstime", "diskio_bytesread", "diskio_byteswritten", "cpu_time_qos_default",
+            "cpu_time_qos_maintenance", "cpu_time_qos_background", "cpu_time_qos_utility", "cpu_time_qos_legacy",
+            "cpu_time_qos_user_initiated", "cpu_time_qos_user_interactive", "billed_system_time",
+            "serviced_system_time",
+        )
+    ]  # fmt: skip
+
+
+def process_memory_gb(pid: Optional[int] = None) -> float:
+    """Memory a process really holds, in GiB.
+
+    On macOS this is the *physical footprint* (what Activity Monitor shows as "Memory"),
+    which includes Metal/MPS buffers in unified memory. The resident set size does not:
+    a process holding 3 GiB of GPU tensors reports an RSS of a few hundred MB. Other
+    platforms fall back to the RSS.
+    """
+    pid = os.getpid() if pid is None else int(pid)
+    if sys.platform == "darwin":
+        info = _RUsageInfoV2()
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        if libc.proc_pid_rusage(pid, 2, ctypes.byref(info)) == 0:  # RUSAGE_INFO_V2
+            return info.phys_footprint / 2**30
+    import psutil
+
+    return psutil.Process(pid).memory_info().rss / 2**30
 
 
 def peak_rss_mb() -> float:

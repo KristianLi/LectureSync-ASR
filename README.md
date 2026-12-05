@@ -231,6 +231,7 @@ overridden with `--config my.yaml` or `--set section.key=value`.
 | `visual.hold_coverage` | `0.6` | From this share of covered segments, gaps keep the slide shown last |
 | `asr.filter_hallucinations` | `true` | Drop decoder loops and stock phrases invented on non-speech audio |
 | `lora.*` | | Rank, alpha, learning rate, batch size, accumulation, precision |
+| `lora.max_memory_gb` | `auto` | Training stops itself above this memory use (`auto` = 60% of RAM) |
 
 ## Fine-tuning Whisper with LoRA
 
@@ -241,6 +242,9 @@ python -m src.train_lora --smoke-test
 # Accented English (EdAcc) on a free Colab T4: fp16, effective batch size 16
 python -m src.train_lora --dataset edinburghcstr/edacc --precision fp16 \
     --batch-size 8 --grad-accum-steps 2 --max-steps 1000
+
+# The same on a 16 GB Mac: the defaults (batch 2 x accumulation 8, checkpointing)
+python -m src.train_lora --dataset edinburghcstr/edacc --max-steps 1000
 
 # Your own data: JSONL or CSV with "audio" and "text" columns
 python -m src.train_lora --manifest data/train.jsonl --eval-manifest data/dev.jsonl
@@ -256,6 +260,23 @@ Notes:
   `bf16` is available on GPUs that support it.
 - Only the adapter is saved (a few MB). Load it with `--lora <dir>` or
   `asr.lora_checkpoint`.
+- **Memory on a Mac.** Whisper pads every clip to 30 s, so the activations kept for
+  the backward pass are large: whisper-small at batch 8 in fp32 needs about 15 GB.
+  On Apple silicon the GPU shares system RAM, and a run that outgrows it does not stop
+  with an error; macOS swaps until the machine stalls (on a 16 GB Mac with little free
+  disk this ended in a kernel watchdog panic). Training is therefore protected three
+  ways, all configurable under `lora.*`:
+  - `gradient_checkpointing: true` recomputes activations instead of storing them
+    (whisper-small, batch 2: about 4 GB peak, at the cost of extra compute);
+  - `mps_memory_fraction: 0.6` caps the MPS allocator, so an oversized batch raises
+    "MPS backend out of memory" instead of swapping;
+  - `max_memory_gb: auto` stops the process above 60% of physical RAM. It reads the
+    physical footprint, because the RSS does not include GPU buffers on Apple silicon.
+- **Larger models on a small machine.** `lora.target_modules` also takes one regex, e.g.
+  `".*decoder.*(q_proj|k_proj|v_proj|out_proj)"`. With LoRA only in the decoder the
+  encoder runs without gradients, which is what makes `whisper-large-v3-turbo` (32
+  encoder layers, 4 decoder layers) trainable on a 16 GB Mac: about 5 GB peak at batch 2.
+  Checkpoints stored in fp16 are loaded with fp32 master weights for training.
 
 ## Evaluation
 
@@ -358,7 +379,7 @@ To fill a row, run the latency command on that machine (add `--device cpu` or
 
 ## Tests
 
-`pytest` runs 20 tests in `tests/test_pipeline.py`:
+`pytest` runs 23 tests in `tests/test_pipeline.py`:
 
 - generated fixtures: a two-page CS deck (PyMuPDF) and a speech-shaped WAV (NumPy + soundfile),
 - VAD rules: a 0.4 s pause is merged, a 1.5 s pause splits, 70 s of speech is cut into
@@ -367,7 +388,9 @@ To fill a row, run the latency command on that machine (add `--device cpu` or
   brute-force enumeration,
 - the full `VAD -> ASR -> Aligner -> Vocab` chain on the auto-detected device and on
   CPU, asserting output schemas and that models and tensors sit on the expected device,
-- LoRA adapter loading (merged and as a live adapter),
+- LoRA adapter loading (merged and as a live adapter) and a two-step LoRA training run
+  with gradient checkpointing, fp32 training of fp16-stored checkpoints and decoder-only LoRA,
+- the training memory guard, including that GPU tensors count towards the limit,
 - the visual channel: a synthetic pillar-boxed screen recording with a known page
   timeline (three pages that share every word, a move back to an earlier page, a stretch
   without slides) must be matched frame by frame, must fix an alignment that text cannot

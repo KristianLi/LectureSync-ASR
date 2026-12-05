@@ -213,6 +213,7 @@ python -m src.pipeline --audio lecture.mp4 --pdf slides.pdf --lora checkpoints/w
 | `visual.hold_coverage` | `0.6` | 有画面证据的片段超过该比例时，空档沿用最后显示的那一页 |
 | `asr.filter_hallucinations` | `true` | 过滤非语音段上的循环重复和套话幻觉 |
 | `lora.*` | | 秩、alpha、学习率、批大小、梯度累积、精度 |
+| `lora.max_memory_gb` | `auto` | 训练进程内存超过此值即自行停止（`auto` = 物理内存的 60%） |
 
 ## 用 LoRA 微调 Whisper
 
@@ -223,6 +224,9 @@ python -m src.train_lora --smoke-test
 # 在免费 Colab T4 上用多口音英语数据集 EdAcc 训练：fp16，等效批大小 16
 python -m src.train_lora --dataset edinburghcstr/edacc --precision fp16 \
     --batch-size 8 --grad-accum-steps 2 --max-steps 1000
+
+# 在 16 GB 内存的 Mac 上做同样的训练：直接用默认值（批大小 2 × 梯度累积 8，开启梯度检查点）
+python -m src.train_lora --dataset edinburghcstr/edacc --max-steps 1000
 
 # 自有数据：包含 "audio" 和 "text" 两列的 JSONL 或 CSV
 python -m src.train_lora --manifest data/train.jsonl --eval-manifest data/dev.jsonl
@@ -236,6 +240,20 @@ python -m src.train_lora --manifest data/train.jsonl --eval-manifest data/dev.js
 - `--precision auto` 在 CUDA 上选择带梯度缩放的 `fp16`，在 MPS/CPU 上选择 `fp32`；支持的 GPU
   上可用 `bf16`。
 - 只保存适配器权重（几 MB）。推理时用 `--lora <dir>` 或 `asr.lora_checkpoint` 加载。
+- **Mac 上的内存。** Whisper 会把每段音频补齐到 30 秒，反向传播要保存的激活值很大：
+  whisper-small 用 fp32、批大小 8 训练约需 15 GB。Apple 芯片的 GPU 与系统共用内存，
+  训练超出内存时不会报错退出，而是让 macOS 不断换页直到卡死（在磁盘空间不足的 16 GB Mac
+  上曾因此触发内核看门狗重启）。因此训练有三层保护，都可在 `lora.*` 下调整：
+  - `gradient_checkpointing: true`：反向传播时重新计算激活值而不是全部保存
+    （whisper-small、批大小 2 时峰值约 4 GB，代价是额外的计算时间）；
+  - `mps_memory_fraction: 0.6`：给 MPS 显存分配设上限，批太大时直接报
+    "MPS backend out of memory"，而不是换页；
+  - `max_memory_gb: auto`：进程内存超过物理内存的 60% 就自行停止。这里读取的是进程的
+    物理内存占用（physical footprint），因为在 Apple 芯片上 RSS 不包含 GPU 缓冲区。
+- **在小内存机器上训练大模型。** `lora.target_modules` 也可以写成一个正则表达式，例如
+  `".*decoder.*(q_proj|k_proj|v_proj|out_proj)"`。只在解码器上加 LoRA 时，编码器不需要计算梯度，
+  这使 `whisper-large-v3-turbo`（32 层编码器、4 层解码器）能在 16 GB 的 Mac 上训练：批大小 2 时
+  峰值约 5 GB。以 fp16 存储的模型在训练时会以 fp32 主权重加载。
 
 ## 评测
 
@@ -324,14 +342,15 @@ python eval/benchmark.py latency --audio path/to/30s_lecture_clip.wav --runs 20
 
 ## 测试
 
-`pytest` 会运行 `tests/test_pipeline.py` 中的 20 个测试：
+`pytest` 会运行 `tests/test_pipeline.py` 中的 23 个测试：
 
 - 自动生成的输入：2 页 CS 课件（PyMuPDF）和一段类语音 WAV（NumPy + soundfile）；
 - VAD 规则：0.4 s 的停顿被合并，1.5 s 的停顿被切开，70 s 的连续语音被切成不超过 30 s 的片段；
 - 动态规划：输出单调、对干扰片段鲁棒，并与暴力枚举的最优解一致；
 - 在自动检测到的设备和 CPU 上分别跑通 `VAD -> ASR -> Aligner -> Vocab` 全流程，检查输出
   结构以及模型和张量是否位于预期设备；
-- LoRA 适配器加载（合并权重与保留适配器两种方式）；
+- LoRA 适配器加载（合并权重与保留适配器两种方式），以及开启梯度检查点的两步 LoRA 训练、以 fp32 训练 fp16 存储的模型、只在解码器上加 LoRA；
+- 训练内存保护，包括 GPU 上的张量必须计入内存上限；
 - 画面通道：合成一段带黑边的屏幕录制，页码时间线已知（三页文字完全相同、一次往回翻页、一段
   没有课件的画面），要求逐帧匹配正确、能修正文本无法解决的对齐、并能从带音轨的视频文件端到端
   跑通；换成不是视频里那份的课件时必须被拒绝；
