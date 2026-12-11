@@ -22,10 +22,11 @@ vad:
   speech_pad_sec: 0.1     # context kept on both sides of every segment
 
 asr:
-  model_name: openai/whisper-small
+  model_name: openai/whisper-large-v3-turbo   # openai/whisper-small: about half the size, more errors
   language: en
   task: transcribe
   lora_checkpoint: null   # path to a PEFT adapter directory produced by src/train_lora.py
+                          # (its base model is loaded in place of model_name)
   merge_lora: true        # fold LoRA deltas into the base weights for faster inference
   batch_size: 8
   num_beams: 1
@@ -70,7 +71,7 @@ vocab:
   min_phrase_chars: 5
 
 lora:
-  base_model: openai/whisper-small
+  base_model: openai/whisper-small   # sized for a Colab T4 / 16 GB Mac; the pipeline follows the adapter's base
   dataset: edinburghcstr/edacc
   train_split: validation   # EdAcc ships only validation/test splits; train on validation, report on test
   eval_split: test

@@ -31,7 +31,7 @@ GitHub 下载一次，之后可完全离线运行（`HF_HUB_OFFLINE=1`）。
 | --- | --- |
 | 设备管理 | 统一的 `DeviceManager`，按 `mps` -> `cuda` -> `cpu` 选择设备。CUDA 用 `float16`；MPS 默认 `float32`，只有通过算子探测后才启用 `float16`，运行时解码失败会自动回退到 `float32`。 |
 | VAD | 通过 `torch.hub` 加载 Silero VAD，离线时依次回退（hub 缓存 -> `silero-vad` 安装包 -> 能量检测）。短于 0.8 s 的停顿会被合并；单段不超过 30 s，超长时在最安静的一帧切开。 |
-| ASR | Hugging Face Whisper（默认 `openai/whisper-small`），可选加载 PEFT LoRA 适配器，通过 `prompt_ids` 注入课件术语，输出短语级时间戳和每段置信度。 |
+| ASR | Hugging Face Whisper（默认 `openai/whisper-large-v3-turbo`，更轻量的选择是 `openai/whisper-small`），可选加载 PEFT LoRA 适配器，通过 `prompt_ids` 注入课件术语，输出短语级时间戳和每段置信度。 |
 | 对齐 | MiniLM 句向量、`N x M` 余弦相似度矩阵，以及带翻页惩罚的单调动态规划。 |
 | 画面对齐 | 输入为视频时，把关键帧与课件渲染图做匹配（先定位课件在画面中的区域，再算归一化相关）。此时由画面决定当前是哪一页，包括文字相同的动画页和往回翻页；没有画面证据的地方由转写文本补足。 |
 | 词汇 | 内置 CS/AI 核心词库与学术词表，结合 RAKE 式名词短语和课件 TF-IDF；每个词附带时间戳与原句。 |
@@ -138,7 +138,7 @@ D[i, p] = S[i, p] + max_{q <= p} ( D[i-1, q] - lambda * pen(p - q) )
 
 ## 快速开始
 
-环境要求：Python 3.12（`requirements.txt` 中锁定的版本在 3.12 上测试），模型权重约占 1.5 GB
+环境要求：Python 3.12（`requirements.txt` 中锁定的版本在 3.12 上测试），模型权重约占 2 GB
 磁盘。不需要系统安装 `ffmpeg`：视频和压缩音频由 PyAV 解码，它的安装包自带 FFmpeg 库。
 
 ```bash
@@ -170,8 +170,8 @@ python -m src.pipeline --audio lecture.mp4 --pdf slides.pdf --out outputs/lectur
 输出目录中会生成 `notes.md`、`result.json`、渲染后的课件图片和 16 kHz WAV。常用选项：
 
 ```bash
-# 更小更快的模型
-python -m src.pipeline --audio lecture.mp4 --pdf slides.pdf --set asr.model_name=openai/whisper-tiny
+# 更小更快、但错误更多的模型
+python -m src.pipeline --audio lecture.mp4 --pdf slides.pdf --set asr.model_name=openai/whisper-small
 
 # 使用微调后的适配器和自定义术语表（每行一个词）
 python -m src.pipeline --audio lecture.mp4 --pdf slides.pdf --lora checkpoints/whisper-small-lora-edacc --glossary terms.txt
@@ -199,7 +199,7 @@ python -m src.pipeline --audio lecture.mp4 --pdf slides.pdf --lora checkpoints/w
 | `runtime.dtype` | `auto` | MPS 上的 `float16` 会先探测，失败则回退 `float32` |
 | `vad.min_silence_sec` | `0.8` | 短于该值的停顿会被合并 |
 | `vad.max_segment_sec` | `30.0` | 单个语音片段的时长上限 |
-| `asr.model_name` | `openai/whisper-small` | Hub 上任意 Whisper 模型 |
+| `asr.model_name` | `openai/whisper-large-v3-turbo` | Hub 上任意 Whisper 模型；加载 LoRA 适配器时改用适配器训练时的模型 |
 | `asr.lora_checkpoint` | `null` | PEFT 适配器目录 |
 | `asr.prompt_max_tokens` | `120` | 术语提示的 token 预算 |
 | `aligner.embedding_model` | `sentence-transformers/all-MiniLM-L6-v2` | 句向量模型 |
@@ -239,7 +239,9 @@ python -m src.train_lora --manifest data/train.jsonl --eval-manifest data/dev.js
 - 音频直接用 `soundfile` 从数据集的原始字节解码，不依赖 `torchcodec`。
 - `--precision auto` 在 CUDA 上选择带梯度缩放的 `fp16`，在 MPS/CPU 上选择 `fp32`；支持的 GPU
   上可用 `bf16`。
-- 只保存适配器权重（几 MB）。推理时用 `--lora <dir>` 或 `asr.lora_checkpoint` 加载。
+- 只保存适配器权重（几 MB）。推理时用 `--lora <dir>` 或 `asr.lora_checkpoint` 加载。流水线会改用
+  适配器训练时的模型，所以用默认 `lora.base_model`（whisper-small）训练的适配器，在转写默认模型
+  是 whisper-large-v3-turbo 时也能直接使用。
 - **Mac 上的内存。** Whisper 会把每段音频补齐到 30 秒，反向传播要保存的激活值很大：
   whisper-small 用 fp32、批大小 8 训练约需 15 GB。Apple 芯片的 GPU 与系统共用内存，
   训练超出内存时不会报错退出，而是让 macOS 不断换页直到卡死（在磁盘空间不足的 16 GB Mac
@@ -316,7 +318,7 @@ python eval/benchmark.py latency --audio path/to/30s_lecture_clip.wav --runs 20
 | LoRA Whisper + 术语提示 | `TBD` | `TBD` | `TBD` |
 
 **推理延迟与内存** - `openai/whisper-small`，一段 30 s 课堂片段，预热 3 次后测量 20 次
-（`eval/benchmark.py latency --audio <clip>`）
+（`eval/benchmark.py latency --model openai/whisper-small --audio <clip>`）
 
 | 机器 | 后端 | dtype | avg_ms | p95_ms | RTF | 峰值 RSS (MB) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -358,7 +360,7 @@ python eval/benchmark.py latency --audio path/to/30s_lecture_clip.wav --runs 20
 - 在 macOS 上，用系统 `say` 命令合成一段包含两个主题的讲解：两页课件都必须被找到，翻页点
   必须落在主题切换处，术语必须带有时间戳并落在正确的页上。
 
-为缩短运行时间默认使用 whisper-tiny；`LECTURESYNC_TEST_MODEL=openai/whisper-small pytest`
+为缩短运行时间默认使用 whisper-tiny；`LECTURESYNC_TEST_MODEL=openai/whisper-large-v3-turbo pytest`
 可测试默认模型。
 
 ## 已知局限
@@ -379,8 +381,12 @@ python eval/benchmark.py latency --audio path/to/30s_lecture_clip.wav --runs 20
 
 ## 常见问题
 
-- *首次运行很慢，或离线时失败。* 模型在首次使用时下载：Whisper small（约 1 GB）、MiniLM
-  （约 90 MB）、Silero VAD（约 2 MB）。
+- *首次运行很慢，或离线时失败。* 模型在首次使用时下载：Whisper large-v3-turbo（约 1.6 GB；
+  whisper-small 约 1 GB）、MiniLM（约 90 MB）、Silero VAD（约 2 MB）。
+- *转写时内存占用太高。* 用 `float32` 时，turbo 模型光权重就占 3.2 GB，另外还有
+  `asr.batch_size` 个 30 s 片段的激活值。可以调小 `asr.batch_size`（例如 `4`），在 GPU
+  或 Apple 芯片上使用 `runtime.dtype: float16`（会先探测，失败则回退 `float32`），或者
+  换成 `openai/whisper-small`。
 - *画面通道没有启用。* 日志里出现 `Video does not show the slides` 表示画面中没有任何区域与课件
   吻合：请确认 PDF 是这一讲用的课件，并且回放是屏幕流而不是教室摄像机。
 - *macOS 上 `torch.hub` 报证书错误。* VAD 加载器会自动让 OpenSSL 使用 `certifi` 的证书；

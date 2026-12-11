@@ -817,7 +817,7 @@ def test_build_lora_model_options(workdir: Path) -> None:
 
 
 def test_lora_adapter_loading(config: Dict[str, Any], device_manager: DeviceManager, workdir: Path) -> None:
-    """A PEFT LoRA checkpoint can be attached both merged and as a live adapter."""
+    """A PEFT LoRA checkpoint can be attached merged or live, and brings its own base model."""
     from peft import LoraConfig, get_peft_model
     from transformers import WhisperForConditionalGeneration
 
@@ -833,6 +833,11 @@ def test_lora_adapter_loading(config: Dict[str, Any], device_manager: DeviceMana
         assert has_lora_layers == (not merge)
         assert next(asr.model.parameters()).device.type == device_manager.device.type
         assert_transcript_schema(asr.transcribe([clip]), 2.0)
+
+    # An adapter only fits the weights it was trained on, so it decides the base model
+    # (an unloadable name proves the configured model is never fetched).
+    other = dict(config["asr"], model_name="openai/not-the-adapter-base")
+    assert WhisperASR(other, device_manager, lora_checkpoint=adapter_dir).load().model_name == TEST_MODEL
 
     with pytest.raises(FileNotFoundError):
         WhisperASR(config["asr"], device_manager, lora_checkpoint=workdir / "missing_adapter").load()

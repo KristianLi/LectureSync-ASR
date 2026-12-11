@@ -115,6 +115,20 @@ class TranscriptSegment(TypedDict):
 
 ProgressCallback = Callable[[int, int], None]
 
+DEFAULT_MODEL = "openai/whisper-large-v3-turbo"
+
+
+def adapter_base_model(checkpoint: PathLike) -> Optional[str]:
+    """Base checkpoint a PEFT LoRA adapter was trained on (``None`` when not recorded).
+
+    Raises:
+        FileNotFoundError: ``checkpoint`` has no ``adapter_config.json``.
+    """
+    path = Path(checkpoint) / "adapter_config.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"No adapter_config.json in LoRA checkpoint: {checkpoint}")
+    return json.loads(path.read_text(encoding="utf-8")).get("base_model_name_or_path") or None
+
 
 class WhisperASR:
     """HuggingFace Whisper wrapper tuned for lecture audio.
@@ -124,7 +138,8 @@ class WhisperASR:
         device_manager: Shared :class:`DeviceManager`; created on demand when omitted.
         model_name: Overrides ``config["model_name"]``.
         lora_checkpoint: Overrides ``config["lora_checkpoint"]``; a directory written by
-            ``src/train_lora.py`` (contains ``adapter_config.json``).
+            ``src/train_lora.py`` (contains ``adapter_config.json``). The base model it
+            records replaces ``model_name``.
 
     Example:
         >>> asr = WhisperASR(config["asr"], device_manager).load()
@@ -141,9 +156,11 @@ class WhisperASR:
         lora_checkpoint: Optional[PathLike] = None,
     ) -> None:
         cfg = dict(config or {})
-        self.model_name: str = str(model_name or cfg.get("model_name", "openai/whisper-small"))
+        self.model_name: str = str(model_name or cfg.get("model_name", DEFAULT_MODEL))
         checkpoint = lora_checkpoint if lora_checkpoint is not None else cfg.get("lora_checkpoint")
         self.lora_checkpoint: Optional[Path] = Path(checkpoint) if checkpoint else None
+        if self.lora_checkpoint is not None:
+            self._follow_adapter_base_model(self.lora_checkpoint)
         self.merge_lora: bool = bool(cfg.get("merge_lora", True))
         self.language: str = str(cfg.get("language", "en"))
         self.task: str = str(cfg.get("task", "transcribe"))
@@ -205,18 +222,31 @@ class WhisperASR:
         self._configure_special_tokens()
         return self
 
+    def _follow_adapter_base_model(self, checkpoint: Path) -> None:
+        """Load the checkpoint the adapter was trained on instead of ``model_name``.
+
+        An adapter only fits the weights it was trained on (whisper-small and
+        whisper-large-v3-turbo differ in width and depth), so an adapter trained with the
+        default ``lora.base_model`` keeps working while the default ASR model is another one.
+        """
+        trained_on = adapter_base_model(checkpoint)
+        if not trained_on or trained_on == self.model_name:
+            return
+        if Path(trained_on).is_absolute() and not Path(trained_on).exists():
+            logger.warning(
+                "LoRA adapter was trained on %s, which no longer exists; applying it to %s.",
+                trained_on, self.model_name,
+            )
+            return
+        logger.warning(
+            "LoRA adapter was trained on %s; loading that model instead of %s.", trained_on, self.model_name
+        )
+        self.model_name = trained_on
+
     def _attach_lora(self, model: torch.nn.Module, checkpoint: Path) -> torch.nn.Module:
         """Wrap ``model`` with a PEFT LoRA adapter and optionally merge it into the weights."""
         from peft import PeftModel
 
-        if not (checkpoint / "adapter_config.json").is_file():
-            raise FileNotFoundError(f"No adapter_config.json in LoRA checkpoint: {checkpoint}")
-        adapter_cfg = json.loads((checkpoint / "adapter_config.json").read_text(encoding="utf-8"))
-        trained_on = adapter_cfg.get("base_model_name_or_path")
-        if trained_on and trained_on != self.model_name:
-            logger.warning(
-                "LoRA adapter was trained on %s but is being applied to %s.", trained_on, self.model_name
-            )
         peft_model = PeftModel.from_pretrained(model, str(checkpoint))
         if self.merge_lora:
             logger.info("Merging LoRA adapter from %s into the base weights", checkpoint)

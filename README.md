@@ -34,7 +34,7 @@ Hugging Face Hub / GitHub on first use; after that the tool runs offline
 | --- | --- |
 | Device handling | One `DeviceManager` selects `mps` -> `cuda` -> `cpu`. `float16` on CUDA; on MPS `float32` by default, `float16` only after an operator probe, with automatic fallback to `float32` if decoding fails at runtime. |
 | VAD | Silero VAD through `torch.hub`, with offline fallbacks (hub cache -> `silero-vad` wheel -> energy detector). Pauses under 0.8 s are merged; segments are capped at 30 s and cut at the quietest frame. |
-| ASR | Hugging Face Whisper (`openai/whisper-small` by default), optional PEFT LoRA adapter, slide terminology injected via `prompt_ids`, phrase-level timestamps, per-segment confidence. |
+| ASR | Hugging Face Whisper (`openai/whisper-large-v3-turbo` by default, `openai/whisper-small` as the lighter option), optional PEFT LoRA adapter, slide terminology injected via `prompt_ids`, phrase-level timestamps, per-segment confidence. |
 | Alignment | MiniLM sentence embeddings, an `N x M` cosine-similarity matrix and a monotonic dynamic program with a jump penalty. |
 | Visual alignment | For video input, key frames are matched against slide renderings (normalised correlation after locating the slide region in the frame). The picture then decides which slide is shown, including look-alike animation pages and moves back to earlier slides; the transcript fills the gaps. |
 | Vocabulary | Built-in CS/AI lexicon and academic word list, RAKE-style noun phrases and TF-IDF over slides; each term carries timestamps and its spoken sentence. |
@@ -153,7 +153,7 @@ lecturer), fall back to the text-only alignment automatically.
 ## Quick start
 
 Requirements: Python 3.12 (the pinned versions in `requirements.txt` were tested on
-3.12) and about 1.5 GB of disk space for model weights. No system `ffmpeg` is needed:
+3.12) and about 2 GB of disk space for model weights. No system `ffmpeg` is needed:
 video and compressed audio are decoded with PyAV, whose wheel bundles the FFmpeg libraries.
 ```bash
 git clone https://github.com/KristianLi/LectureSync-ASR.git
@@ -186,8 +186,8 @@ This writes `notes.md`, `result.json`, the rendered slides and a 16 kHz WAV to t
 output directory. Useful options:
 
 ```bash
-# Smaller, faster model
-python -m src.pipeline --audio lecture.mp4 --pdf slides.pdf --set asr.model_name=openai/whisper-tiny
+# Smaller, faster, less accurate model
+python -m src.pipeline --audio lecture.mp4 --pdf slides.pdf --set asr.model_name=openai/whisper-small
 
 # Fine-tuned adapter and your own glossary (one term per line)
 python -m src.pipeline --audio lecture.mp4 --pdf slides.pdf --lora checkpoints/whisper-small-lora-edacc --glossary terms.txt
@@ -217,7 +217,7 @@ overridden with `--config my.yaml` or `--set section.key=value`.
 | `runtime.dtype` | `auto` | `float16` on MPS is probed first and falls back to `float32` |
 | `vad.min_silence_sec` | `0.8` | Pauses shorter than this are merged |
 | `vad.max_segment_sec` | `30.0` | Upper bound for one speech segment |
-| `asr.model_name` | `openai/whisper-small` | Any Whisper checkpoint on the Hub |
+| `asr.model_name` | `openai/whisper-large-v3-turbo` | Any Whisper checkpoint on the Hub; a LoRA adapter overrides it with the checkpoint it was trained on |
 | `asr.lora_checkpoint` | `null` | PEFT adapter directory |
 | `asr.prompt_max_tokens` | `120` | Token budget of the glossary prompt |
 | `aligner.embedding_model` | `sentence-transformers/all-MiniLM-L6-v2` | Sentence encoder |
@@ -259,7 +259,9 @@ Notes:
 - `--precision auto` picks `fp16` with a gradient scaler on CUDA and `fp32` on MPS/CPU.
   `bf16` is available on GPUs that support it.
 - Only the adapter is saved (a few MB). Load it with `--lora <dir>` or
-  `asr.lora_checkpoint`.
+  `asr.lora_checkpoint`. The pipeline then loads the checkpoint the adapter was trained
+  on, so an adapter trained on the default `lora.base_model` (whisper-small) also works
+  while the transcription default is whisper-large-v3-turbo.
 - **Memory on a Mac.** Whisper pads every clip to 30 s, so the activations kept for
   the backward pass are large: whisper-small at batch 8 in fp32 needs about 15 GB.
   On Apple silicon the GPU shares system RAM, and a run that outgrows it does not stop
@@ -351,7 +353,7 @@ How to read this:
 | LoRA Whisper + glossary prompt | `TBD` | `TBD` | `TBD` |
 
 **Inference latency and memory** - `openai/whisper-small`, one 30 s lecture clip, 20
-runs after 3 warm-up runs (`eval/benchmark.py latency --audio <clip>`)
+runs after 3 warm-up runs (`eval/benchmark.py latency --model openai/whisper-small --audio <clip>`)
 
 | Machine | Backend | dtype | avg_ms | p95_ms | RTF | Peak RSS (MB) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -401,7 +403,7 @@ To fill a row, run the latency command on that machine (add `--device cpu` or
   found, the page turn must fall at the topic change, and terms must carry timestamps
   on the correct slide.
 
-Whisper-tiny is used to keep the run short; `LECTURESYNC_TEST_MODEL=openai/whisper-small pytest`
+Whisper-tiny is used to keep the run short; `LECTURESYNC_TEST_MODEL=openai/whisper-large-v3-turbo pytest`
 tests the default model.
 
 ## Limitations
@@ -433,7 +435,12 @@ tests the default model.
 ## Troubleshooting
 
 - *First run is slow or fails offline.* Models are downloaded on first use: Whisper
-  small (about 1 GB), MiniLM (about 90 MB), Silero VAD (about 2 MB).
+  large-v3-turbo (about 1.6 GB; whisper-small is about 1 GB), MiniLM (about 90 MB), Silero
+  VAD (about 2 MB).
+- *Transcription uses too much memory.* In `float32` the turbo model alone holds 3.2 GB
+  of weights, plus the activations of `asr.batch_size` 30 s chunks. Lower
+  `asr.batch_size` (e.g. `4`), use `runtime.dtype: float16` on a GPU or Apple silicon
+  (probed, with a fallback to `float32`), or switch to `openai/whisper-small`.
 - *The visual channel did not switch on.* The log line `Video does not show the slides`
   means no region of the picture matched the deck: check that the PDF is the deck used
   in that lecture and that the recording is the screen stream, not the room camera.

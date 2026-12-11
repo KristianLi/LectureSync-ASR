@@ -380,7 +380,7 @@ mark.ls-term { background: color-mix(in srgb, var(--color-accent) 22%, transpare
 
 def build_app() -> gr.Blocks:
     """Assemble the Gradio Blocks application."""
-    default_model = str(_BASE_CONFIG["asr"].get("model_name", "openai/whisper-small"))
+    default_model = str(_BASE_CONFIG["asr"].get("model_name", "openai/whisper-large-v3-turbo"))
     model_choices = WHISPER_CHOICES if default_model in WHISPER_CHOICES else [default_model, *WHISPER_CHOICES]
 
     with gr.Blocks(title="LectureSync-ASR") as demo:

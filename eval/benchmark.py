@@ -46,7 +46,7 @@ import numpy as np  # noqa: E402
 import psutil  # noqa: E402
 import torch  # noqa: E402
 
-from src.asr import WhisperASR  # noqa: E402
+from src.asr import WhisperASR, adapter_base_model  # noqa: E402
 from src.train_lora import load_records  # noqa: E402
 from src.utils import (  # noqa: E402
     SAMPLE_RATE,
@@ -208,6 +208,9 @@ def run_accuracy(args: argparse.Namespace, config: Dict[str, Any]) -> Dict[str, 
     asr_cfg = dict(config["asr"], sub_segment_timestamps=False)
     if args.model:
         asr_cfg["model_name"] = args.model
+    elif args.lora:
+        # Compare the adapter with the model it was trained on, not with the default ASR model.
+        asr_cfg["model_name"] = adapter_base_model(args.lora) or asr_cfg["model_name"]
     if args.batch_size:
         asr_cfg["batch_size"] = args.batch_size
 
