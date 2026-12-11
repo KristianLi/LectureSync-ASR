@@ -29,7 +29,7 @@ GitHub 下载一次，之后可完全离线运行（`HF_HUB_OFFLINE=1`）。
 
 | 方面 | 实现内容 |
 | --- | --- |
-| 设备管理 | 统一的 `DeviceManager`，按 `mps` -> `cuda` -> `cpu` 选择设备。CUDA 用 `float16`；MPS 默认 `float32`，只有通过算子探测后才启用 `float16`，运行时解码失败会自动回退到 `float32`。 |
+| 设备管理 | 统一的 `DeviceManager`，按 `mps` -> `cuda` -> `cpu` 选择设备。CUDA 用 `float16`；MPS 通过算子探测后也用 `float16`；CPU 用 `float32`。解码时如果半精度算子出错，会自动回退到 `float32`。 |
 | VAD | 通过 `torch.hub` 加载 Silero VAD，离线时依次回退（hub 缓存 -> `silero-vad` 安装包 -> 能量检测）。短于 0.8 s 的停顿会被合并；单段不超过 30 s，超长时在最安静的一帧切开。 |
 | ASR | Hugging Face Whisper（默认 `openai/whisper-large-v3-turbo`，更轻量的选择是 `openai/whisper-small`），可选加载 PEFT LoRA 适配器，通过 `prompt_ids` 注入课件术语，输出短语级时间戳和每段置信度。 |
 | 对齐 | MiniLM 句向量、`N x M` 余弦相似度矩阵，以及带翻页惩罚的单调动态规划。 |
@@ -196,7 +196,7 @@ python -m src.pipeline --audio lecture.mp4 --pdf slides.pdf --lora checkpoints/w
 | 配置项 | 默认值 | 含义 |
 | --- | --- | --- |
 | `runtime.device` | `auto` | `auto`、`mps`、`cuda` 或 `cpu` |
-| `runtime.dtype` | `auto` | MPS 上的 `float16` 会先探测，失败则回退 `float32` |
+| `runtime.dtype` | `auto` | CUDA 和 MPS 用 `float16`（MPS 先探测，失败则回退 `float32`），CPU 用 `float32`；设为 `float32` 则始终用全精度 |
 | `vad.min_silence_sec` | `0.8` | 短于该值的停顿会被合并 |
 | `vad.max_segment_sec` | `30.0` | 单个语音片段的时长上限 |
 | `asr.model_name` | `openai/whisper-large-v3-turbo` | Hub 上任意 Whisper 模型；加载 LoRA 适配器时改用适配器训练时的模型 |
@@ -336,10 +336,11 @@ python eval/benchmark.py latency --audio path/to/30s_lecture_clip.wav --runs 20
 - 峰值 RSS 不包含 Metal 驱动内存，而 MPS 上模型权重正是放在那里：脚本报告的
   `mps_driver_mb` 为 1447 MB（`float32`）和 1255 MB（`float16`）。CPU 那一行没有这部分内存，
   所以 RSS 更高。
-- 在这台机器上，MPS 的 `float16` 与 `float32` 得到的转写结果相同。它仍然需要手动开启
-  （`--dtype float16` / `runtime.dtype: float16`），因为并非所有 macOS 与芯片组合都能保证这一点。
+- 在这台机器上，MPS 的 `float16` 与 `float32` 得到的转写结果相同，现在是默认设置。探测只能发现
+  缺失或输出非有限值的算子，发现不了所有数值差异，所以换一种 macOS 与芯片组合时，可以用
+  `--dtype float32` 对比一下。
 
-填写方法：在对应机器上运行延迟评测命令（其他变体加上 `--device cpu` 或 `--dtype float16`），
+填写方法：在对应机器上运行延迟评测命令（其他变体加上 `--device cpu` 或 `--dtype float32`），
 把打印出的表格行复制进来。
 
 ## 测试
@@ -383,10 +384,11 @@ python eval/benchmark.py latency --audio path/to/30s_lecture_clip.wav --runs 20
 
 - *首次运行很慢，或离线时失败。* 模型在首次使用时下载：Whisper large-v3-turbo（约 1.6 GB；
   whisper-small 约 1 GB）、MiniLM（约 90 MB）、Silero VAD（约 2 MB）。
-- *转写时内存占用太高。* 用 `float32` 时，turbo 模型光权重就占 3.2 GB，另外还有
-  `asr.batch_size` 个 30 s 片段的激活值。可以调小 `asr.batch_size`（例如 `4`），在 GPU
-  或 Apple 芯片上使用 `runtime.dtype: float16`（会先探测，失败则回退 `float32`），或者
-  换成 `openai/whisper-small`。
+- *转写时内存占用太高。* turbo 模型的权重在 `float16`（GPU 和 Apple 芯片上的默认）下占 1.6 GB，
+  在 `float32`（CPU，或探测失败时）下占 3.2 GB，另外还有 `asr.batch_size` 个 30 s 片段的
+  激活值。可以调小 `asr.batch_size`（例如 `4`），或者换成 `openai/whisper-small`。
+- *在 Mac 上转写结果明显不对，但加 `--device cpu` 就正常。* 加上 `--set runtime.dtype=float32`
+  运行：`float16` 探测只能发现缺失或输出非有限值的算子，发现不了所有数值差异。
 - *画面通道没有启用。* 日志里出现 `Video does not show the slides` 表示画面中没有任何区域与课件
   吻合：请确认 PDF 是这一讲用的课件，并且回放是屏幕流而不是教室摄像机。
 - *macOS 上 `torch.hub` 报证书错误。* VAD 加载器会自动让 OpenSSL 使用 `certifi` 的证书；

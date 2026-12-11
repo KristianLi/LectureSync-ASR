@@ -314,8 +314,11 @@ def pipeline(config: Dict[str, Any], device_manager: DeviceManager) -> LecturePi
 def test_device_manager_picks_a_usable_device(device_manager: DeviceManager) -> None:
     assert device_manager.device.type in {"mps", "cuda", "cpu"}
     assert device_manager.dtype in {torch.float32, torch.float16}
-    if device_manager.device.type in {"mps", "cpu"}:
-        assert device_manager.dtype == torch.float32  # the safe default away from CUDA
+    if device_manager.device.type == "cpu":
+        assert device_manager.dtype == torch.float32
+    elif device_manager.device.type == "mps":  # half precision only where the operator probe passes
+        assert (device_manager.dtype == torch.float16) == device_manager.probe_half_precision()
+    assert DeviceManager(device_manager.device.type, "float32").dtype == torch.float32  # explicit float32 is kept
     x = torch.randn(4, 4, device=device_manager.device, dtype=device_manager.dtype)
     y = x @ x.T
     device_manager.synchronize()  # must not raise on any backend

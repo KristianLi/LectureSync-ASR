@@ -32,7 +32,7 @@ Hugging Face Hub / GitHub on first use; after that the tool runs offline
 
 | Area | What is implemented |
 | --- | --- |
-| Device handling | One `DeviceManager` selects `mps` -> `cuda` -> `cpu`. `float16` on CUDA; on MPS `float32` by default, `float16` only after an operator probe, with automatic fallback to `float32` if decoding fails at runtime. |
+| Device handling | One `DeviceManager` selects `mps` -> `cuda` -> `cpu`. `float16` on CUDA and, after an operator probe, on MPS; `float32` on CPU. If a half-precision kernel fails during decoding, the run falls back to `float32`. |
 | VAD | Silero VAD through `torch.hub`, with offline fallbacks (hub cache -> `silero-vad` wheel -> energy detector). Pauses under 0.8 s are merged; segments are capped at 30 s and cut at the quietest frame. |
 | ASR | Hugging Face Whisper (`openai/whisper-large-v3-turbo` by default, `openai/whisper-small` as the lighter option), optional PEFT LoRA adapter, slide terminology injected via `prompt_ids`, phrase-level timestamps, per-segment confidence. |
 | Alignment | MiniLM sentence embeddings, an `N x M` cosine-similarity matrix and a monotonic dynamic program with a jump penalty. |
@@ -214,7 +214,7 @@ overridden with `--config my.yaml` or `--set section.key=value`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `runtime.device` | `auto` | `auto`, `mps`, `cuda` or `cpu` |
-| `runtime.dtype` | `auto` | `float16` on MPS is probed first and falls back to `float32` |
+| `runtime.dtype` | `auto` | `float16` on CUDA and MPS (MPS is probed first and falls back to `float32`), `float32` on CPU; `float32` forces full precision |
 | `vad.min_silence_sec` | `0.8` | Pauses shorter than this are merged |
 | `vad.max_segment_sec` | `30.0` | Upper bound for one speech segment |
 | `asr.model_name` | `openai/whisper-large-v3-turbo` | Any Whisper checkpoint on the Hub; a LoRA adapter overrides it with the checkpoint it was trained on |
@@ -372,12 +372,12 @@ Notes on the Mac mini (M4) rows, measured on 2026-11-24 with PyTorch 2.15.0:
 - Peak RSS excludes Metal driver memory, which is where the weights live on MPS:
   1447 MB (`float32`) and 1255 MB (`float16`) were reported as `mps_driver_mb`. The CPU
   row has no such second pool, which is why its RSS is higher.
-- `float16` on MPS produced the same transcript as `float32` on this machine. It stays
-  opt-in (`--dtype float16` / `runtime.dtype: float16`) because that is not guaranteed
-  on every macOS and chip combination.
+- `float16` on MPS produced the same transcript as `float32` on this machine and is the
+  default. The probe catches missing or non-finite kernels, not every numerical
+  difference, so on another macOS and chip combination compare with `--dtype float32`.
 
 To fill a row, run the latency command on that machine (add `--device cpu` or
-`--dtype float16` for the other variants) and copy the printed table row.
+`--dtype float32` for the other variants) and copy the printed table row.
 
 ## Tests
 
@@ -437,10 +437,13 @@ tests the default model.
 - *First run is slow or fails offline.* Models are downloaded on first use: Whisper
   large-v3-turbo (about 1.6 GB; whisper-small is about 1 GB), MiniLM (about 90 MB), Silero
   VAD (about 2 MB).
-- *Transcription uses too much memory.* In `float32` the turbo model alone holds 3.2 GB
-  of weights, plus the activations of `asr.batch_size` 30 s chunks. Lower
-  `asr.batch_size` (e.g. `4`), use `runtime.dtype: float16` on a GPU or Apple silicon
-  (probed, with a fallback to `float32`), or switch to `openai/whisper-small`.
+- *Transcription uses too much memory.* The turbo model holds 1.6 GB of weights in
+  `float16` (the default on a GPU and Apple silicon) and 3.2 GB in `float32` (CPU, or when
+  the probe fails), plus the activations of `asr.batch_size` 30 s chunks. Lower
+  `asr.batch_size` (e.g. `4`) or switch to `openai/whisper-small`.
+- *Transcripts look wrong on a Mac but fine with `--device cpu`.* Run with
+  `--set runtime.dtype=float32`: the `float16` probe catches missing or non-finite
+  kernels, not every numerical difference.
 - *The visual channel did not switch on.* The log line `Video does not show the slides`
   means no region of the picture matched the deck: check that the PDF is the deck used
   in that lecture and that the recording is the screen stream, not the room camera.

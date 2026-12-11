@@ -4,7 +4,7 @@
 
 runtime:
   device: auto            # auto | mps | cuda | cpu
-  dtype: auto             # auto | float32 | float16 (float16 on MPS is probed and falls back to float32)
+  dtype: auto             # auto = float16 on CUDA and MPS (MPS is probed first, falls back to float32), float32 on CPU
   log_level: INFO
   work_dir: outputs       # rendered slides, normalised audio, exported notes
 

@@ -129,10 +129,13 @@ class DeviceManager:
     Precision policy:
 
     * ``cuda`` uses ``float16`` (large speed-up, well supported).
-    * ``mps`` uses ``float32`` by default. ``float16`` is only used when explicitly
-      requested *and* :meth:`probe_half_precision` shows the operators Whisper needs
-      run and stay finite on this machine's Metal backend; otherwise it falls back.
+    * ``mps`` uses ``float16`` only after :meth:`probe_half_precision` shows the
+      operators Whisper needs run and stay finite on this machine's Metal backend, and
+      ``float32`` otherwise. Decoding also drops to ``float32`` if a half-precision
+      kernel fails at runtime (see :meth:`fallback_to_float32`).
     * ``cpu`` always uses ``float32``.
+
+    Requesting ``float32`` explicitly keeps full precision on every device.
     """
 
     def __init__(self, preferred: str = "auto", dtype: str = "auto") -> None:
@@ -175,11 +178,12 @@ class DeviceManager:
             return torch.float32
         if kind == "cuda":
             return torch.float32 if requested in {"float32", "fp32"} else torch.float16
-        # mps
-        if requested in {"float16", "fp16", "half"}:
-            if self.probe_half_precision():
-                return torch.float16
-            logger.warning("MPS float16 probe failed; falling back to float32.")
+        # mps: half precision unless float32 was asked for, and only where the probe passes
+        if requested in {"float32", "fp32"}:
+            return torch.float32
+        if self.probe_half_precision():
+            return torch.float16
+        logger.warning("MPS float16 probe failed; falling back to float32.")
         return torch.float32
 
     # -- capability probing ---------------------------------------------------------

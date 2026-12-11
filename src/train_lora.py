@@ -518,7 +518,8 @@ def train(cfg: Mapping[str, Any], train_records: SpeechRecords, eval_records: Op
     np.random.seed(seed)
     torch.manual_seed(seed)
 
-    device_manager = device_manager or DeviceManager()
+    # Weights stay float32 for training; mixed precision comes from the precision plan.
+    device_manager = device_manager or DeviceManager(dtype="float32")
     device = device_manager.device
     plan = resolve_precision(str(cfg.get("precision", "auto")), device)
     if device_manager.is_mps:
@@ -690,7 +691,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if value is not None:
             cfg[key] = value
 
-    device_manager = DeviceManager(args.device or str(config.get("runtime", {}).get("device", "auto")))
+    device_manager = DeviceManager(args.device or str(config.get("runtime", {}).get("device", "auto")), "float32")
 
     if args.smoke_test:
         cfg.update(
